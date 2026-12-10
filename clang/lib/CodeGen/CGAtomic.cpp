@@ -393,6 +393,122 @@ bool AtomicInfo::emitMemSetZeroIfNecessary() const {
   return true;
 }
 
+static void emitAtomicIntCapPtrCmpXchgWeak(CodeGenFunction &CGF, AtomicExpr *E,
+                                       Address Dest, Address Ptr,
+                                       Address Val1, Address Val2,
+                                       uint64_t Size,
+                                       llvm::AtomicOrdering SuccessOrder,
+                                       llvm::AtomicOrdering FailureOrder,
+                                       llvm::SyncScope::ID Scope) {
+  llvm::BasicBlock *EntryBB = CGF.Builder.GetInsertBlock();
+  llvm::BasicBlock *CmpXchgBB = CGF.createBasicBlock("cmpxchg.actual", CGF.CurFn);
+  llvm::BasicBlock *UpdateBB =
+      CGF.createBasicBlock("cmpxchg.update", CGF.CurFn);
+  llvm::BasicBlock *StoreBB = CGF.createBasicBlock("cmpxchg.store", CGF.CurFn);
+  llvm::BasicBlock *ContinueBB =
+      CGF.createBasicBlock("cmpxchg.continue", CGF.CurFn);
+
+  llvm::LoadInst *Expected = CGF.Builder.CreateLoad(Val1, "expected");
+  llvm::Value *ExpectedAddress = CGF.getPointerAddress(Expected);
+  llvm::LoadInst *Desired = CGF.Builder.CreateLoad(Val2, "desired");
+  llvm::LoadInst *Initial = CGF.Builder.CreateLoad(Ptr, "initial");
+  Initial->setAtomic(FailureOrder, Scope);
+  Initial->setVolatile(E->isVolatile());
+  llvm::Value *InitialAddress = CGF.getPointerAddress(Initial);
+
+  llvm::Value *InitialCmp =
+      CGF.Builder.CreateICmpEQ(InitialAddress, ExpectedAddress);
+  CGF.Builder.CreateCondBr(InitialCmp, CmpXchgBB, StoreBB);
+
+  CGF.Builder.SetInsertPoint(CmpXchgBB);
+  llvm::AtomicCmpXchgInst *Pair = CGF.Builder.CreateAtomicCmpXchg(
+      Ptr.getPointer(), Initial, Desired, SuccessOrder, FailureOrder, Scope);
+  Pair->setVolatile(E->isVolatile());
+  Pair->setWeak(true);
+  llvm::Value *Result = CGF.Builder.CreateExtractValue(Pair, 1);
+  CGF.Builder.CreateCondBr(Result, ContinueBB, UpdateBB);
+
+  CGF.Builder.SetInsertPoint(UpdateBB);
+  llvm::Value *Swapped = CGF.Builder.CreateExtractValue(Pair, 0, "swapped");
+  CGF.Builder.CreateBr(StoreBB);
+
+  CGF.Builder.SetInsertPoint(StoreBB);
+  llvm::PHINode *Store =
+      CGF.Builder.CreatePHI(CGF.Builder.getPtrTy(200), 2, "old");
+  Store->addIncoming(Initial, EntryBB);
+  Store->addIncoming(Swapped, UpdateBB);
+  CGF.Builder.CreateStore(Store, Val1);
+  CGF.Builder.CreateBr(ContinueBB);
+
+  CGF.Builder.SetInsertPoint(ContinueBB);
+  llvm::PHINode *FinalResult =
+      CGF.Builder.CreatePHI(CGF.Builder.getInt1Ty(), 2);
+  FinalResult->addIncoming(CGF.Builder.getFalse(), StoreBB);
+  FinalResult->addIncoming(CGF.Builder.getTrue(), CmpXchgBB);
+  CGF.EmitStoreOfScalar(FinalResult, CGF.MakeAddrLValue(Dest, E->getType()));
+}
+
+static void emitAtomicIntCapPtrCmpXchgStrong(CodeGenFunction &CGF, AtomicExpr *E,
+                                       Address Dest, Address Ptr,
+                                       Address Val1, Address Val2,
+                                       uint64_t Size,
+                                       llvm::AtomicOrdering SuccessOrder,
+                                       llvm::AtomicOrdering FailureOrder,
+                                       llvm::SyncScope::ID Scope) {
+  llvm::BasicBlock *EntryBB = CGF.Builder.GetInsertBlock();
+  llvm::BasicBlock *RetryBB = CGF.createBasicBlock("cmpxchg.retry", CGF.CurFn);
+  llvm::BasicBlock *UpdateBB =
+      CGF.createBasicBlock("cmpxchg.update", CGF.CurFn);
+  llvm::BasicBlock *StoreBB = CGF.createBasicBlock("cmpxchg.store", CGF.CurFn);
+  llvm::BasicBlock *ContinueBB =
+      CGF.createBasicBlock("cmpxchg.continue", CGF.CurFn);
+
+  llvm::LoadInst *Expected = CGF.Builder.CreateLoad(Val1, "expected");
+  llvm::Value *ExpectedAddress = CGF.getPointerAddress(Expected);
+  llvm::LoadInst *Desired = CGF.Builder.CreateLoad(Val2, "desired");
+  llvm::LoadInst *Initial = CGF.Builder.CreateLoad(Ptr, "initial");
+  Initial->setAtomic(FailureOrder, Scope);
+  Initial->setVolatile(E->isVolatile());
+  llvm::Value *InitialAddress = CGF.getPointerAddress(Initial);
+
+  llvm::Value *InitialCmp =
+      CGF.Builder.CreateICmpEQ(InitialAddress, ExpectedAddress);
+  CGF.Builder.CreateCondBr(InitialCmp, RetryBB, StoreBB);
+
+  CGF.Builder.SetInsertPoint(RetryBB);
+  llvm::PHINode *Observed =
+      CGF.Builder.CreatePHI(Expected->getType(), 2, "observed");
+  Observed->addIncoming(Initial, EntryBB);
+  llvm::AtomicCmpXchgInst *Pair = CGF.Builder.CreateAtomicCmpXchg(
+      Ptr.getPointer(), Observed, Desired, SuccessOrder, FailureOrder, Scope);
+  Pair->setVolatile(E->isVolatile());
+  Pair->setWeak(false);
+  llvm::Value *Result = CGF.Builder.CreateExtractValue(Pair, 1);
+  CGF.Builder.CreateCondBr(Result, ContinueBB, UpdateBB);
+
+  CGF.Builder.SetInsertPoint(UpdateBB);
+  llvm::Value *Swapped = CGF.Builder.CreateExtractValue(Pair, 0, "swapped");
+  Observed->addIncoming(Swapped, UpdateBB);
+  llvm::Value *SwappedAddress = CGF.getPointerAddress(Swapped);
+  llvm::Value *Cmp = CGF.Builder.CreateICmpEQ(SwappedAddress, ExpectedAddress);
+  CGF.Builder.CreateCondBr(Cmp, RetryBB, StoreBB);
+
+  CGF.Builder.SetInsertPoint(StoreBB);
+  llvm::PHINode *Store =
+      CGF.Builder.CreatePHI(CGF.Builder.getPtrTy(200), 2, "old");
+  Store->addIncoming(Initial, EntryBB);
+  Store->addIncoming(Swapped, UpdateBB);
+  CGF.Builder.CreateStore(Store, Val1);
+  CGF.Builder.CreateBr(ContinueBB);
+
+  CGF.Builder.SetInsertPoint(ContinueBB);
+  llvm::PHINode *FinalResult =
+      CGF.Builder.CreatePHI(CGF.Builder.getInt1Ty(), 2);
+  FinalResult->addIncoming(CGF.Builder.getFalse(), StoreBB);
+  FinalResult->addIncoming(CGF.Builder.getTrue(), RetryBB);
+  CGF.EmitStoreOfScalar(FinalResult, CGF.MakeAddrLValue(Dest, E->getType()));
+}
+
 static void emitAtomicCmpXchg(CodeGenFunction &CGF, AtomicExpr *E, bool IsWeak,
                               Address Dest, Address Ptr,
                               Address Val1, Address Val2,
@@ -400,6 +516,13 @@ static void emitAtomicCmpXchg(CodeGenFunction &CGF, AtomicExpr *E, bool IsWeak,
                               llvm::AtomicOrdering SuccessOrder,
                               llvm::AtomicOrdering FailureOrder,
                               llvm::SyncScope::ID Scope) {
+  if (E->getPtr()->getType()->getPointeeType()->isCHERICapabilityType(CGF.getContext(), true))
+    return IsWeak ? emitAtomicIntCapPtrCmpXchgWeak(CGF, E, Dest, Ptr, Val1,
+                                                   Val2, Size, SuccessOrder,
+                                                   FailureOrder, Scope)
+                  : emitAtomicIntCapPtrCmpXchgStrong(CGF, E, Dest, Ptr, Val1,
+                                                     Val2, Size, SuccessOrder,
+                                                     FailureOrder, Scope);
   // Note that cmpxchg doesn't support weak cmpxchg, at least at the moment.
   llvm::Value *Expected = CGF.Builder.CreateLoad(Val1);
   llvm::Value *Desired = CGF.Builder.CreateLoad(Val2);
