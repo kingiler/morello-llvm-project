@@ -3198,6 +3198,8 @@ static SDValue emitComparison(SDValue LHS, SDValue RHS, ISD::CondCode CC,
   }
 
   if (VT.isFatPointer()) {
+    if (CC == ISD::SETEQ || CC == ISD::SETNE)
+      return DAG.getNode(AArch64ISD::CapCheckEquals, dl, MVT::i32, LHS, RHS);
     SDValue SubReg = DAG.getTargetConstant(AArch64::sub_64, dl, MVT::i32);
 
     auto getCapCmpOp = [&](SDValue Node) {
