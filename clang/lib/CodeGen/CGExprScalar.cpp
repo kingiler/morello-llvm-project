@@ -381,11 +381,16 @@ public:
   /// EmitPointerToBoolConversion - Perform a pointer to boolean conversion.
   Value *EmitPointerToBoolConversion(Value *V, QualType QT) {
     Value *Zero = CGF.CGM.getNullPointer(cast<llvm::PointerType>(V->getType()), QT);
-
+    llvm::Function *Fn =
+        CGF.CGM.getIntrinsic(llvm::Intrinsic::cheri_cap_tag_get);
+    llvm::CallInst *Call = Builder.CreateCall(Fn, {V});
+    V = Builder.CreateSelect(Call, V, Zero);
     return Builder.CreateICmpNE(V, Zero, "tobool");
   }
 
   Value *EmitIntToBoolConversion(Value *V) {
+    if (V->getType()->isPointerTy())
+      V = CGF.getPointerAddress(V);
     // Because of the type rules of C, we often end up computing a
     // logical value, then zero extending it to int, then wanting it
     // as a logical value again.  Optimize this common case.
@@ -4965,6 +4970,31 @@ Value *ScalarExprEmitter::EmitCompare(const BinaryOperator *E,
           LHS = Builder.CreateStripInvariantGroup(LHS);
         if (RHSTy.mayBeDynamicClass())
           RHS = Builder.CreateStripInvariantGroup(RHS);
+      }
+
+      QualType LHSTy = E->getLHS()->IgnoreImpCasts()->getType();
+      QualType RHSTy = E->getRHS()->IgnoreImpCasts()->getType();
+
+      if ((LHSTy->isIntCapType() && RHSTy->isIntCapType()) ||
+          (LHSTy->isIntCapType() &&
+           !RHSTy->isCHERICapabilityType(CGF.getContext(), false)) ||
+          (!LHSTy->isCHERICapabilityType(CGF.getContext(), false) &&
+           RHSTy->isIntCapType())) {
+        LHS = CGF.getPointerAddress(LHS);
+        RHS = CGF.getPointerAddress(RHS);
+      }
+
+      if (LHSTy->isPointerType() && RHSTy->isPointerType()) {
+        llvm::Function *LFn =
+            CGF.CGM.getIntrinsic(llvm::Intrinsic::cheri_cap_tag_get);
+        llvm::CallInst *LCall = Builder.CreateCall(LFn, {LHS});
+        LHS = Builder.CreateSelect(
+            LCall, LHS, llvm::Constant::getNullValue(LHS->getType()));
+        llvm::Function *RFn =
+            CGF.CGM.getIntrinsic(llvm::Intrinsic::cheri_cap_tag_get);
+        llvm::CallInst *RCall = Builder.CreateCall(RFn, {RHS});
+        RHS = Builder.CreateSelect(
+            RCall, RHS, llvm::Constant::getNullValue(RHS->getType()));
       }
 
       Result = Builder.CreateICmp(UICmpOpc, LHS, RHS, "cmp");
