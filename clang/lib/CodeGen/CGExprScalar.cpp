@@ -44,6 +44,7 @@
 #include "llvm/IR/MatrixBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/TypeSize.h"
+#include "llvm/Support/raw_ostream.h"
 #include <cstdarg>
 #include <optional>
 
@@ -4949,6 +4950,16 @@ Value *ScalarExprEmitter::EmitCompare(const BinaryOperator *E,
       else
         Result = Builder.CreateFCmpS(FCmpOpc, LHS, RHS, "cmp");
     } else if (LHSTy->hasSignedIntegerRepresentation()) {
+      QualType LHSTy = E->getLHS()->IgnoreImpCasts()->getType();
+      QualType RHSTy = E->getRHS()->IgnoreImpCasts()->getType();
+      if ((LHSTy->isIntCapType() && RHSTy->isIntCapType()) ||
+          (LHSTy->isIntCapType() &&
+           !RHSTy->isCHERICapabilityType(CGF.getContext(), false)) ||
+          (!LHSTy->isCHERICapabilityType(CGF.getContext(), false) &&
+           RHSTy->isIntCapType())) {
+        LHS = CGF.getPointerAddress(LHS);
+        RHS = CGF.getPointerAddress(RHS);
+      }
       Result = Builder.CreateICmp(SICmpOpc, LHS, RHS, "cmp");
     } else {
       // Unsigned integers and pointers.
@@ -4971,7 +4982,6 @@ Value *ScalarExprEmitter::EmitCompare(const BinaryOperator *E,
 
       QualType LHSTy = E->getLHS()->IgnoreImpCasts()->getType();
       QualType RHSTy = E->getRHS()->IgnoreImpCasts()->getType();
-
       if ((LHSTy->isIntCapType() && RHSTy->isIntCapType()) ||
           (LHSTy->isIntCapType() &&
            !RHSTy->isCHERICapabilityType(CGF.getContext(), false)) ||
