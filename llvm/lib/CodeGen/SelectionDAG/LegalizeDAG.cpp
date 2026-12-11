@@ -3176,7 +3176,12 @@ bool SelectionDAGLegalize::ExpandNode(SDNode *Node) {
     }
 
     SDValue Success =
-        DAG.getSetCC(dl, Node->getValueType(1), LHS, RHS, ISD::SETEQ);
+        AtomicType.isCapability()
+            ? DAG.getNode(ISD::INTRINSIC_WO_CHAIN, dl, Node->getValueType(1),
+                          DAG.getTargetConstant(
+                              Intrinsic::cheri_cap_equal_exact, dl, MVT::i32),
+                          LHS, RHS)
+            : DAG.getSetCC(dl, Node->getValueType(1), LHS, RHS, ISD::SETEQ);
 
     Results.push_back(ExtRes.getValue(0));
     Results.push_back(Success);
